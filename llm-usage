@@ -1200,7 +1200,11 @@ def summary_row(rows: list[dict]) -> dict | None:
 
 def _row_pct_text(r: dict) -> str:
     util = _real_number(r.get("utilization"))
-    return f"{util:.0f}%" if util is not None else "?"
+    if util is None:
+        return "?"
+    if 0 < util < 1:
+        return "<1%"
+    return f"{util:.0f}%"
 
 
 def row_layout_widths(rows: list[dict], width: int) -> tuple[int, int]:
@@ -3133,6 +3137,11 @@ const PACE = {over: ["pace-over", "\\u2191", " over pace"],
               under: ["pace-under", "\\u2193", " under pace"],
               on: ["pace-on", null, null]};
 
+function fmtUtil(util) {
+  if (util > 0 && util < 1) return "<1%";
+  return util.toFixed(0) + "%";
+}
+
 function rowEl(it) {
   const hasUtil = typeof it.utilization === "number" &&
     Number.isFinite(it.utilization);
@@ -3193,7 +3202,7 @@ function rowEl(it) {
     track.appendChild(tick);
   }
 
-  const utilEl = h("span", "util", util.toFixed(0) + "%");
+  const utilEl = h("span", "util", fmtUtil(util));
   if (util > 100) utilEl.appendChild(h("span", "ovf", "\\u2191"));
   return h("div", "rowline",
     h("div", "row-head",

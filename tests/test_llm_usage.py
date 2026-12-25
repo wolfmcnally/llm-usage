@@ -1681,7 +1681,10 @@ class AntigravityTests(unittest.TestCase):
         self.assertIn("Null Group", plain)
         self.assertNotIn("(no usage data)", plain)
         self.assertEqual(plain.count("unreadable"), 4)
-        self.assertIn("28%", plain)
+        self.assertIn("7-day   <1%", plain)
+        self.assertIn("5-hour  28%", plain)
+        self.assertIn("7-day    0%", plain)
+        self.assertIn("5-hour   0%", plain)
 
     def test_all_unreadable_pools_preserve_rows_warning_and_summary(self):
         body = {
@@ -1956,6 +1959,21 @@ class SummaryRowTests(unittest.TestCase):
             ]},
             "credits": {"remaining_credits": 0},
         }
+        small_pos_body = {
+            "usage": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "g-w", "window": "weekly",
+                     "remaining_fraction": 0.9988872408866882,
+                     "reset_time": "2030-01-07T22:04:38Z"},
+                    {"id": "g-5h", "window": "5h",
+                     "remaining_fraction": 1.006065011024475,
+                     "reset_time": "2030-01-01T00:46:55Z"}]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-w", "window": "weekly", "remaining_fraction": 1},
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1}]},
+            ]},
+            "credits": {"remaining_credits": 0},
+        }
         all_bad_body = {
             "usage": {"groups": [
                 {"name": "Gemini Models", "buckets": [
@@ -1976,13 +1994,30 @@ class SummaryRowTests(unittest.TestCase):
         self.assertNotIn("Number(it.utilization) || 0", mixed_page)
         self.assertIn("Number.isFinite(it.utilization)", mixed_page)
         self.assertIn('"utilization": null', mixed_page)
+        self.assertIn('return "<1%"', mixed_page)
+
+        # CLI formatting check for sub-1% positive, genuine 0%, integer >=1%, and unknown.
+        self.assertEqual(llm_usage._row_pct_text({"utilization": 0.0}), "0%")
+        self.assertEqual(llm_usage._row_pct_text({"utilization": 0.04}), "<1%")
+        self.assertEqual(llm_usage._row_pct_text({"utilization": 0.1}), "<1%")
+        self.assertEqual(llm_usage._row_pct_text({"utilization": 0.9}), "<1%")
+        self.assertEqual(llm_usage._row_pct_text({"utilization": 1.0}), "1%")
+        self.assertEqual(llm_usage._row_pct_text({"utilization": 4.0}), "4%")
+        self.assertEqual(llm_usage._row_pct_text({"utilization": None}), "?")
 
         node = llm_usage.shutil.which("node")
         if not node:
             return
 
         # Execute the exact HTML page script against a minimal DOM harness for
-        # both open and collapsed cards across mixed and all-unreadable payloads.
+        # both open and collapsed cards across mixed, small-positive, and
+        # all-unreadable payloads.
+        small_pos_page = llm_usage.build_html_page({
+            "anthropic": {"ok": False, "error": "none", "windows": {}},
+            "openai": {"ok": False, "error": "none", "windows": {}},
+            "antigravity": build_agy(small_pos_body),
+            "generated_at": AGY_NOW,
+        }, "static")
         all_bad_page = llm_usage.build_html_page({
             "anthropic": {"ok": False, "error": "none", "windows": {}},
             "openai": {"ok": False, "error": "none", "windows": {}},
@@ -2050,12 +2085,15 @@ function runPage(html, storedCollapsed) {
     empty: findAll(body, e => e.className === "empty").map(e => e.textContent),
   };
 }
-const [mixedFile, allBadFile] = process.argv.slice(1);
+const [mixedFile, smallPosFile, allBadFile] = process.argv.slice(1);
 const mixed = fs.readFileSync(mixedFile, "utf8");
+const smallPos = fs.readFileSync(smallPosFile, "utf8");
 const allBad = fs.readFileSync(allBadFile, "utf8");
 console.log(JSON.stringify({
   mixedOpen: runPage(mixed, null),
   mixedClosed: runPage(mixed, {antigravity: true}),
+  smallPosOpen: runPage(smallPos, null),
+  smallPosClosed: runPage(smallPos, {antigravity: true}),
   allBadOpen: runPage(allBad, null),
   allBadClosed: runPage(allBad, {antigravity: true}),
 }));
@@ -2063,11 +2101,13 @@ console.log(JSON.stringify({
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             m_path = Path(tmp) / "mixed.html"
+            s_path = Path(tmp) / "small_pos.html"
             b_path = Path(tmp) / "all_bad.html"
             m_path.write_text(mixed_page, encoding="utf-8")
+            s_path.write_text(small_pos_page, encoding="utf-8")
             b_path.write_text(all_bad_page, encoding="utf-8")
             proc = llm_usage.subprocess.run(
-                [node, "-e", harness, str(m_path), str(b_path)],
+                [node, "-e", harness, str(m_path), str(s_path), str(b_path)],
                 capture_output=True, text=True, check=True, timeout=10)
         dom = json.loads(proc.stdout)
 
@@ -2093,6 +2133,25 @@ console.log(JSON.stringify({
         self.assertEqual([(r["label"], r["util"], r["tracks"])
                           for r in mc["rows"]], [
             ("Gemini Models · 5-hour", "29%", 1),
+        ])
+
+        # Small positive (0.1%) vs genuine zero (0%) vs out-of-range unknown:
+        # open and collapsed summary both display <1% for 0.1%, 0% for genuine 0.
+        so = dom["smallPosOpen"]
+        self.assertEqual(so["alerts"], [
+            "1 quota pool reported no readable value: Gemini Models · 5-hour"])
+        self.assertEqual([(r["label"], r["util"], r["unreadable"], r["tracks"])
+                          for r in so["rows"]], [
+            ("7-day", "<1%", [], 1),
+            ("5-hour", "?", ["unreadable"], 0),
+            ("7-day", "0%", [], 1),
+            ("5-hour", "0%", [], 1),
+        ])
+        sc = dom["smallPosClosed"]
+        self.assertEqual(sc["alerts"], so["alerts"])
+        self.assertEqual([(r["label"], r["util"], r["tracks"])
+                          for r in sc["rows"]], [
+            ("Gemini Models · 7-day", "<1%", 1),
         ])
 
         # All-unreadable open: group preserved, both rows ? unreadable, no 0%.
