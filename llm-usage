@@ -1112,19 +1112,32 @@ def pace_verdict(usage_pct: float, now_pct: float | None) -> str | None:
     return "on"
 
 
-def usage_row(label: str, utilization: float, window_seconds: float | None,
+def usage_row(label: str, utilization: float | None,
+              window_seconds: float | None,
               reset_seconds: float | None) -> dict:
     """A view row: one limit window with its severity and pace verdict."""
     now_pct = window_elapsed_pct(window_seconds, reset_seconds)
+    util = _real_number(utilization)
+    if util is None:
+        return {
+            "type": "row",
+            "label": label,
+            "utilization": None,
+            "severity": None,
+            "window_seconds": window_seconds,
+            "reset_seconds": reset_seconds,
+            "now_pct": now_pct,
+            "pace": None,
+        }
     return {
         "type": "row",
         "label": label,
-        "utilization": utilization,
-        "severity": severity_tone(utilization),
+        "utilization": util,
+        "severity": severity_tone(util),
         "window_seconds": window_seconds,
         "reset_seconds": reset_seconds,
         "now_pct": now_pct,
-        "pace": pace_verdict(utilization, now_pct),
+        "pace": pace_verdict(util, now_pct),
     }
 
 
@@ -1140,10 +1153,12 @@ def summary_row(rows: list[dict]) -> dict | None:
     so far (usage / elapsed share), or by its current usage when the
     window's elapsed share is unknown or under SUMMARY_MIN_ELAPSED_PCT.
     Ties go to higher current usage, then the sooner reset, then display
-    order. Headings and rows without a numeric usage are never chosen.
+    order. If no row has a numeric usage, falls back to an explicit
+    unreadable row (utilization is None), preferring the sooner reset.
     The chosen row keeps its group heading in its label.
     """
     best = None
+    unreadable_best = None
     heading = None
     for index, item in enumerate(rows):
         if item.get("type") == "heading":
@@ -1152,30 +1167,45 @@ def summary_row(rows: list[dict]) -> dict | None:
         if item.get("type") != "row":
             continue
         util = _real_number(item.get("utilization"))
+        reset = _real_number(item.get("reset_seconds"))
         if util is None:
+            if "utilization" in item and item.get("utilization") is None:
+                key = (reset if reset is not None else float("inf"), index)
+                if unreadable_best is None or key < unreadable_best[0]:
+                    unreadable_best = (key, heading, item)
             continue
         now = _real_number(item.get("now_pct"))
         paced = now is not None and now >= SUMMARY_MIN_ELAPSED_PCT
         score = util * 100 / now if paced else util
-        reset = _real_number(item.get("reset_seconds"))
         key = (-score, -util, reset if reset is not None else float("inf"),
                index)
         if best is None or key < best[0]:
             best = (key, heading, item, paced, score)
-    if best is None:
+    if best is not None:
+        _, heading, item, paced, score = best
+        basis = "projected" if paced else "current"
+        out_score: float | None = round(score, 1)
+    elif unreadable_best is not None:
+        _, heading, item = unreadable_best
+        basis, out_score = "unreadable", None
+    else:
         return None
-    _, heading, item, paced, score = best
     summary = dict(item)
     if heading:
         summary["label"] = f"{heading} · {item['label']}"
-    summary["basis"] = "projected" if paced else "current"
-    summary["score"] = round(score, 1)
+    summary["basis"] = basis
+    summary["score"] = out_score
     return summary
+
+
+def _row_pct_text(r: dict) -> str:
+    util = _real_number(r.get("utilization"))
+    return f"{util:.0f}%" if util is not None else "?"
 
 
 def row_layout_widths(rows: list[dict], width: int) -> tuple[int, int]:
     """Shared (label, percent) column widths for a section's view rows."""
-    pct_w = max((len(f"{r['utilization']:.0f}%") for r in rows), default=3)
+    pct_w = max((len(_row_pct_text(r)) for r in rows), default=3)
     max_label_w = max(
         1,
         width - LABEL_GAP_W - pct_w - BAR_GAP_W - OVERFLOW_W
@@ -1193,28 +1223,44 @@ PACE_STYLES = {
 
 
 def row(r: dict, width: int, label_w: int, pct_w: int) -> str:
-    label, usage_pct = r["label"], r["utilization"]
+    label = r["label"]
+    usage_pct = _real_number(r.get("utilization"))
     now_pct, reset_seconds = r["now_pct"], r["reset_seconds"]
     raw_label = fit_text(label, label_w)
     label_col_w = label_w + LABEL_GAP_W
-    pct_text = f"{usage_pct:.0f}%"
+    pct_text = _row_pct_text(r)
     pct_col_w = max(pct_w, len(pct_text))
     pct_str = f"{pct_text:>{pct_col_w}}"
     bar_w = max(min_bar_width(width),
                 width - label_col_w - pct_col_w - BAR_GAP_W - OVERFLOW_W)
-    bar, overflow = render_bar(bar_w, usage_pct)
     lbl = f"{BOLD}{raw_label:<{label_w}}{RESET}{' ' * LABEL_GAP_W}"
-    pct_color = color_for_pct(usage_pct)
-    overflow_mark = f" {fg256(203)}↑{RESET}" if overflow else "  "
-    line1 = f"{lbl}{pct_color}{pct_str}{RESET} {bar}{overflow_mark}"
     bar_start = label_col_w + pct_col_w + BAR_GAP_W
-
-    line0 = ""
     countdown_text = (
         f"in {fmt_relative(reset_seconds)}"
         if reset_seconds is not None else None
     )
-    if now_pct is not None:
+
+    if usage_pct is None:
+        line0 = (
+            " " * bar_start + SUB_FG + countdown_text + RESET
+            if countdown_text else ""
+        )
+        line1 = (
+            f"{lbl}{TONES['warn']}{pct_str}{RESET} "
+            f"{TONES['warn']}unreadable{RESET}"
+        )
+        return "\n".join([
+            clip_ansi(line0, width),
+            clip_ansi(line1, width),
+        ])
+
+    bar, overflow = render_bar(bar_w, usage_pct)
+    pct_color = color_for_pct(usage_pct)
+    overflow_mark = f" {fg256(203)}↑{RESET}" if overflow else "  "
+    line1 = f"{lbl}{pct_color}{pct_str}{RESET} {bar}{overflow_mark}"
+
+    line0 = ""
+    if now_pct is not None and r.get("pace") in PACE_STYLES:
         margin = usage_pct - now_pct
         pace_color, arrow, verdict = PACE_STYLES[r["pace"]]
         if arrow is None:
@@ -2836,20 +2882,24 @@ def antigravity_view(snapshot: dict) -> dict:
     view.update(ok=True, groups=groups,
                 credits={"remaining": balance} if balance is not None
                 else None)
-    unreadable = 0
+    unreadable: list[str] = []
     for group in groups:
-        rows = [usage_row(b["label"], b["utilization"], b["window_seconds"],
-                          b["reset_seconds"])
-                for b in group["buckets"] if b["utilization"] is not None]
-        unreadable += sum(b["utilization"] is None for b in group["buckets"])
+        rows = []
+        for b in group["buckets"]:
+            rows.append(usage_row(b["label"], b["utilization"],
+                                  b["window_seconds"], b["reset_seconds"]))
+            if b["utilization"] is None:
+                unreadable.append(f"{group['name']} · {b['label']}")
         if rows:
             display["rows"].append({"type": "heading", "text": group["name"],
                                     "badges": []})
             display["rows"].extend(rows)
     if unreadable:
+        count = len(unreadable)
+        names = ", ".join(unreadable)
         display["alerts"].append(seg(
-            f"{unreadable} quota pool{'s' if unreadable != 1 else ''} "
-            "reported no readable value", "warn"))
+            f"{count} quota pool{'s' if count != 1 else ''} "
+            f"reported no readable value: {names}", "warn"))
     # Like agy's own status line, show AI credits only when there are some.
     if balance is not None and balance > 0:
         display["extras"] = [[seg(f"{balance:g} AI credits", "good")]]
@@ -2972,6 +3022,7 @@ main{display:grid;gap:18px;
 .util{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;
   min-width:3.4ch;text-align:right;letter-spacing:-.02em}
 .util .ovf{color:var(--critical);font-size:14px;font-weight:700}
+.unreadable{font-size:12.5px}
 .track{position:relative;flex:1;height:12px}
 .track-clip{position:absolute;inset:0;border-radius:6px;overflow:hidden;
   background:var(--trackbg)}
@@ -3083,9 +3134,24 @@ const PACE = {over: ["pace-over", "\\u2191", " over pace"],
               on: ["pace-on", null, null]};
 
 function rowEl(it) {
-  const util = Math.max(0, Number(it.utilization) || 0);
+  const hasUtil = typeof it.utilization === "number" &&
+    Number.isFinite(it.utilization);
   const rem = typeof it.reset_seconds === "number"
     ? Math.max(0, it.reset_seconds - elapsed()) : null;
+  const resetSeg = rem !== null
+    ? h("span", null, "resets in " + fmtRel(rem)) : null;
+
+  if (!hasUtil) {
+    return h("div", "rowline row-unreadable",
+      h("div", "row-head",
+        h("span", "row-label", it.label),
+        h("span", "row-meta", ...metaSegs(resetSeg))),
+      h("div", "row-body",
+        h("span", "util t-warn", "?"),
+        h("span", "unreadable t-warn", "unreadable")));
+  }
+
+  const util = Math.max(0, it.utilization);
   const nowPct = typeof it.now_pct === "number" ? it.now_pct : null;
   const fillPct = Math.min(util, 100);
 
@@ -3129,8 +3195,6 @@ function rowEl(it) {
 
   const utilEl = h("span", "util", util.toFixed(0) + "%");
   if (util > 100) utilEl.appendChild(h("span", "ovf", "\\u2191"));
-  const resetSeg = rem !== null
-    ? h("span", null, "resets in " + fmtRel(rem)) : null;
   return h("div", "rowline",
     h("div", "row-head",
       h("span", "row-label", it.label),
@@ -3217,10 +3281,16 @@ function card(key, name, p) {
   const c = h("section", "card", head, body);
   if (!open) {
     // Closed: the header, the service line only when the view has one (it
-    // is null while service is normal), then the bar summary_row picked.
+    // is null while service is normal), any active alerts, then the bar
+    // summary_row picked.
     const svc = serviceEl(d.service);
     if (svc) body.appendChild(svc);
-    if (p.ok && d.summary) body.appendChild(rowEl(d.summary));
+    if (p.ok) {
+      for (const a of d.alerts || []) {
+        body.appendChild(h("div", "alert", segEl(a)));
+      }
+      if (d.summary) body.appendChild(rowEl(d.summary));
+    }
     return c;
   }
   bodyFill(body, d, p);

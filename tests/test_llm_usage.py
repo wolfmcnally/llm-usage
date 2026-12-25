@@ -1588,7 +1588,9 @@ class AntigravityTests(unittest.TestCase):
     def test_pools_render_weekly_first_and_unreadable_is_not_zero(self):
         with mock.patch.object(llm_usage.time, "time", return_value=AGY_NOW):
             view = llm_usage.antigravity_view(agy_snapshot())
+            lines, ok = llm_usage.render_provider_section(view, 100)
         self.assertTrue(view["ok"])
+        self.assertTrue(ok)
         self.assertEqual((view["display"]["title"], view["display"]["plan"]),
                          ("GOOGLE ANTIGRAVITY", ""))
         rows = view["display"]["rows"]
@@ -1596,14 +1598,121 @@ class AntigravityTests(unittest.TestCase):
             [(r.get("text") or r["label"], r.get("utilization"))
              for r in rows],
             [("Fixture Models", None), ("7-day", 25.0), ("5-hour", 60.0),
-             ("Partner Models", None), ("7-day", 0.0)])
+             ("Partner Models", None), ("7-day", 0.0), ("5-hour", None)])
         self.assertEqual(rows[1]["window_seconds"], 7 * 86400)
-        self.assertEqual(view["display"]["alerts"][0]["text"],
-                         "1 quota pool reported no readable value")
+        self.assertIsNone(rows[5]["severity"])
+        self.assertIsNone(rows[5]["pace"])
+        self.assertEqual(
+            view["display"]["alerts"][0]["text"],
+            "1 quota pool reported no readable value: Partner Models · 5-hour")
         partner = view["groups"][1]["buckets"][1]
         self.assertIsNone(partner["utilization"])
+        self.assertIsNone(partner["remaining_fraction"])
         self.assertEqual(view["display"]["extras"], [])
+        plain = [llm_usage.ANSI_RE.sub("", line) for line in lines]
+        self.assertTrue(any("Partner Models · 5-hour" in line for line in plain))
+        self.assertTrue(any(
+            line.startswith("5-hour") and "?" in line and "unreadable" in line
+            and "0%" not in line for line in plain))
+        self.assertTrue(any(
+            line.startswith("7-day") and "0%" in line for line in plain))
         json.dumps(view)
+
+    def test_omitted_null_out_of_range_true_zero_and_valid_buckets(self):
+        body = {
+            "usage": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "g-w", "window": "weekly",
+                     "reset_time": "2030-01-07T00:00:00Z"},  # omitted fraction
+                    {"id": "g-5h", "window": "5h",
+                     "remaining_fraction": 1.006065011024475,  # > 1 out of range
+                     "reset_time": "2030-01-01T01:00:00Z"}]},
+                {"name": "Valid Models", "buckets": [
+                    {"id": "v-w", "window": "weekly",
+                     "remaining_fraction": 0.9988872408866882,
+                     "reset_time": "2030-01-07T00:00:00Z"},
+                    {"id": "v-5h", "window": "5h",
+                     "remaining_fraction": 0.715,
+                     "reset_time": "2030-01-01T03:00:00Z"}]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-w", "window": "weekly", "remaining_fraction": 1},
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0}]},
+                {"name": "Null Group", "buckets": [
+                    {"id": "n-w", "window": "weekly",
+                     "remaining_fraction": None},
+                    {"id": "n-5h", "window": "5h",
+                     "remaining_fraction": -0.05}]},
+            ]},
+            "credits": {"remaining_credits": 0},
+        }
+        with mock.patch.object(llm_usage.time, "time", return_value=AGY_NOW):
+            view = llm_usage.antigravity_view(agy_snapshot(200, body))
+            lines, ok = llm_usage.render_provider_section(view, 100)
+        self.assertTrue(ok)
+        # Downstream JSON preserves explicit null for omitted/null/out-of-range
+        # and exact numeric values for valid and true-zero buckets.
+        by_id = {b["id"]: b for g in view["groups"] for b in g["buckets"]}
+        for bad_id in ("g-w", "g-5h", "n-w", "n-5h"):
+            self.assertIsNone(by_id[bad_id]["remaining_fraction"])
+            self.assertIsNone(by_id[bad_id]["utilization"])
+        self.assertEqual(by_id["v-w"]["utilization"], 0.1)
+        self.assertEqual(by_id["v-5h"]["utilization"], 28.5)
+        self.assertEqual(by_id["3p-w"]["utilization"], 0.0)
+        self.assertEqual(by_id["3p-5h"]["utilization"], 0.0)
+        self.assertIsNone(by_id["3p-w"]["reset_seconds"])
+        self.assertIsNone(by_id["n-w"]["reset_seconds"])
+
+        # All four group headings and all eight rows stay present in display.
+        headings = [r["text"] for r in view["display"]["rows"]
+                    if r["type"] == "heading"]
+        self.assertEqual(headings, ["Gemini Models", "Valid Models",
+                                    "Claude and GPT models", "Null Group"])
+        self.assertEqual(
+            view["display"]["alerts"][0]["text"],
+            "4 quota pools reported no readable value: "
+            "Gemini Models · 7-day, Gemini Models · 5-hour, "
+            "Null Group · 7-day, Null Group · 5-hour")
+        # Numeric pace is preserved on valid rows and absent on unreadable rows.
+        valid_5h = next(r for r in view["display"]["rows"]
+                        if r["type"] == "row" and r["utilization"] == 28.5)
+        self.assertEqual(valid_5h["pace"], "under")
+        self.assertAlmostEqual(valid_5h["now_pct"], 40.0)
+        plain = "\n".join(llm_usage.ANSI_RE.sub("", line) for line in lines)
+        self.assertIn("Null Group", plain)
+        self.assertNotIn("(no usage data)", plain)
+        self.assertEqual(plain.count("unreadable"), 4)
+        self.assertIn("28%", plain)
+
+    def test_all_unreadable_pools_preserve_rows_warning_and_summary(self):
+        body = {
+            "usage": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "g-w", "window": "weekly",
+                     "remaining_fraction": None,
+                     "reset_time": "2030-01-07T00:00:00Z"},
+                    {"id": "g-5h", "window": "5h",
+                     "reset_time": "2030-01-01T01:00:00Z"}]},
+            ]},
+            "credits": {"remaining_credits": 0},
+        }
+        with mock.patch.object(llm_usage.time, "time", return_value=AGY_NOW):
+            view = llm_usage.antigravity_view(agy_snapshot(200, body))
+            lines, ok = llm_usage.render_provider_section(view, 100)
+        self.assertTrue(ok)
+        self.assertEqual(
+            view["display"]["alerts"][0]["text"],
+            "2 quota pools reported no readable value: "
+            "Gemini Models · 7-day, Gemini Models · 5-hour")
+        summary = view["display"]["summary"]
+        self.assertEqual(summary["label"], "Gemini Models · 5-hour")
+        self.assertIsNone(summary["utilization"])
+        self.assertEqual(summary["basis"], "unreadable")
+        self.assertIsNone(summary["score"])
+        plain = "\n".join(llm_usage.ANSI_RE.sub("", line) for line in lines)
+        self.assertIn("Gemini Models", plain)
+        self.assertEqual(plain.count("unreadable"), 2)
+        self.assertNotIn("0%", plain)
+        self.assertNotIn("(no usage data)", plain)
 
     def test_credits_show_only_when_positive(self):
         snap = agy_snapshot()
@@ -1772,7 +1881,16 @@ class SummaryRowTests(unittest.TestCase):
         self.assertEqual(llm_usage.summary_row(rows)["label"],
                          "Claude and GPT models · 7-day")
         self.assertIsNone(llm_usage.summary_row(summary_rows("Only heading")))
+        self.assertIsNone(llm_usage.summary_row([
+            {"type": "row", "label": "text", "utilization": "90"}]))
         self.assertIsNone(llm_usage.summary_row([]))
+        only_unreadable = summary_rows(
+            "Gemini Models", ("7-day", None, None, 600),
+            ("5-hour", None, None, 120))
+        picked = llm_usage.summary_row(only_unreadable)
+        self.assertEqual((picked["label"], picked["utilization"],
+                          picked["basis"], picked["score"]),
+                         ("Gemini Models · 5-hour", None, "unreadable", None))
 
     def test_views_carry_the_summary(self):
         with mock.patch.object(llm_usage.time, "time", return_value=AGY_NOW):
@@ -1811,11 +1929,192 @@ class SummaryRowTests(unittest.TestCase):
         self.assertEqual(closed.count("serviceEl(d.service)"), 1)
         self.assertLess(closed.index("serviceEl(d.service)"),
                         closed.index("rowEl(d.summary)"))
+        self.assertIn("for (const a of d.alerts || [])", closed)
         # The view carries a service segment only when status is abnormal.
         norm = llm_usage.normalize_provider_status
         healthy = {"provider": "antigravity", "status": norm("antigravity", []),
                    "stale": False, "error": None, "age": None}
         self.assertIsNone(llm_usage.service_status_segment(healthy))
+
+    def test_html_renders_unreadable_rows_true_zero_and_collapsed_warnings(self):
+        def build_agy(body):
+            with mock.patch.object(llm_usage.time, "time", return_value=AGY_NOW):
+                return llm_usage.antigravity_view(agy_snapshot(200, body))
+
+        mixed_body = {
+            "usage": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "g-w", "window": "weekly",
+                     "remaining_fraction": None,
+                     "reset_time": "2030-01-07T00:00:00Z"},
+                    {"id": "g-5h", "window": "5h",
+                     "remaining_fraction": 0.715,
+                     "reset_time": "2030-01-01T03:00:00Z"}]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-w", "window": "weekly", "remaining_fraction": 1},
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1}]},
+            ]},
+            "credits": {"remaining_credits": 0},
+        }
+        all_bad_body = {
+            "usage": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "g-w", "window": "weekly",
+                     "reset_time": "2030-01-07T00:00:00Z"},
+                    {"id": "g-5h", "window": "5h",
+                     "remaining_fraction": 1.006,
+                     "reset_time": "2030-01-01T01:00:00Z"}]},
+            ]},
+            "credits": {"remaining_credits": 0},
+        }
+        mixed_page = llm_usage.build_html_page({
+            "anthropic": {"ok": False, "error": "none", "windows": {}},
+            "openai": {"ok": False, "error": "none", "windows": {}},
+            "antigravity": build_agy(mixed_body),
+            "generated_at": AGY_NOW,
+        }, "static")
+        self.assertNotIn("Number(it.utilization) || 0", mixed_page)
+        self.assertIn("Number.isFinite(it.utilization)", mixed_page)
+        self.assertIn('"utilization": null', mixed_page)
+
+        node = llm_usage.shutil.which("node")
+        if not node:
+            return
+
+        # Execute the exact HTML page script against a minimal DOM harness for
+        # both open and collapsed cards across mixed and all-unreadable payloads.
+        all_bad_page = llm_usage.build_html_page({
+            "anthropic": {"ok": False, "error": "none", "windows": {}},
+            "openai": {"ok": False, "error": "none", "windows": {}},
+            "antigravity": build_agy(all_bad_body),
+            "generated_at": AGY_NOW,
+        }, "static")
+        harness = r"""
+const fs = require("fs");
+function runPage(html, storedCollapsed) {
+  const payload = html.match(/<script id="payload"[^>]*>([\s\S]*?)<\/script>/)[1];
+  const code = html.match(/<script>\s*"use strict";([\s\S]*?)<\/script>/)[1];
+  function makeEl(tag) {
+    return {
+      tag, className: "", id: "", dataset: {}, style: {}, attrs: {},
+      children: [], listeners: {},
+      set textContent(v) { this.children = v === "" ? [] : [{text: String(v)}]; },
+      get textContent() {
+        return this.children.map(c => c.text !== undefined ? c.text : c.textContent).join("");
+      },
+      appendChild(c) { this.children.push(c); return c; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      classList: { toggle() {} },
+      querySelector() { return null; },
+      focus() {},
+    };
+  }
+  const providers = makeEl("main");
+  const chip = makeEl("span");
+  const store = storedCollapsed ? {"llm-usage.collapsed": JSON.stringify(storedCollapsed)} : {};
+  const document = {
+    body: { dataset: { mode: "static" } },
+    activeElement: null,
+    getElementById(id) {
+      if (id === "payload") return { textContent: payload };
+      if (id === "providers") return providers;
+      if (id === "mode-chip") return chip;
+      return null;
+    },
+    createElement: makeEl,
+    createTextNode(t) { return { text: String(t) }; },
+  };
+  const window = { localStorage: { getItem: k => store[k] || null, setItem: (k, v) => { store[k] = v; } } };
+  const fn = new Function("document", "window", "setInterval", "fetch", code);
+  fn(document, window, () => {}, () => Promise.reject(new Error("no net")));
+  const agy = providers.children[2];
+  function findAll(el, pred, out = []) {
+    if (!el || el.text !== undefined) return out;
+    if (pred(el)) out.push(el);
+    for (const c of el.children) findAll(c, pred, out);
+    return out;
+  }
+  const body = agy.children[1];
+  return {
+    alerts: findAll(body, e => e.className === "alert").map(e => e.textContent),
+    groups: findAll(body, e => e.className === "group").map(e => e.textContent),
+    rows: findAll(body, e => e.className.split(" ").includes("rowline")).map(r => ({
+      cls: r.className,
+      label: findAll(r, e => e.className === "row-label")[0].textContent,
+      meta: findAll(r, e => e.className === "row-meta")[0].textContent,
+      util: findAll(r, e => e.className.split(" ").includes("util"))[0].textContent,
+      unreadable: findAll(r, e => e.className.split(" ").includes("unreadable")).map(e => e.textContent),
+      tracks: findAll(r, e => e.className === "track").length,
+    })),
+    empty: findAll(body, e => e.className === "empty").map(e => e.textContent),
+  };
+}
+const [mixedFile, allBadFile] = process.argv.slice(1);
+const mixed = fs.readFileSync(mixedFile, "utf8");
+const allBad = fs.readFileSync(allBadFile, "utf8");
+console.log(JSON.stringify({
+  mixedOpen: runPage(mixed, null),
+  mixedClosed: runPage(mixed, {antigravity: true}),
+  allBadOpen: runPage(allBad, null),
+  allBadClosed: runPage(allBad, {antigravity: true}),
+}));
+"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            m_path = Path(tmp) / "mixed.html"
+            b_path = Path(tmp) / "all_bad.html"
+            m_path.write_text(mixed_page, encoding="utf-8")
+            b_path.write_text(all_bad_page, encoding="utf-8")
+            proc = llm_usage.subprocess.run(
+                [node, "-e", harness, str(m_path), str(b_path)],
+                capture_output=True, text=True, check=True, timeout=10)
+        dom = json.loads(proc.stdout)
+
+        # Mixed open: named alert, Gemini 7-day is ? unreadable (no track/0%),
+        # Gemini 5-hour is 29% with track, Claude & GPT both true 0% with track.
+        mo = dom["mixedOpen"]
+        self.assertEqual(mo["alerts"], [
+            "1 quota pool reported no readable value: Gemini Models · 7-day"])
+        self.assertEqual(mo["groups"], ["Gemini Models", "Claude and GPT models"])
+        self.assertEqual([(r["label"], r["util"], r["unreadable"], r["tracks"])
+                          for r in mo["rows"]], [
+            ("7-day", "?", ["unreadable"], 0),
+            ("5-hour", "29%", [], 1),
+            ("7-day", "0%", [], 1),
+            ("5-hour", "0%", [], 1),
+        ])
+        self.assertIn("resets in", mo["rows"][0]["meta"])
+        self.assertNotIn("pace", mo["rows"][0]["meta"])
+
+        # Mixed collapsed: alert stays visible above numeric summary bar.
+        mc = dom["mixedClosed"]
+        self.assertEqual(mc["alerts"], mo["alerts"])
+        self.assertEqual([(r["label"], r["util"], r["tracks"])
+                          for r in mc["rows"]], [
+            ("Gemini Models · 5-hour", "29%", 1),
+        ])
+
+        # All-unreadable open: group preserved, both rows ? unreadable, no 0%.
+        bo = dom["allBadOpen"]
+        self.assertEqual(bo["alerts"], [
+            "2 quota pools reported no readable value: "
+            "Gemini Models · 7-day, Gemini Models · 5-hour"])
+        self.assertEqual(bo["groups"], ["Gemini Models"])
+        self.assertEqual(bo["empty"], [])
+        self.assertEqual([(r["label"], r["util"], r["unreadable"], r["tracks"])
+                          for r in bo["rows"]], [
+            ("7-day", "?", ["unreadable"], 0),
+            ("5-hour", "?", ["unreadable"], 0),
+        ])
+
+        # All-unreadable collapsed: alert plus explicit unreadable summary row.
+        bc = dom["allBadClosed"]
+        self.assertEqual(bc["alerts"], bo["alerts"])
+        self.assertEqual([(r["label"], r["util"], r["unreadable"], r["tracks"])
+                          for r in bc["rows"]], [
+            ("Gemini Models · 5-hour", "?", ["unreadable"], 0),
+        ])
 
 
 if __name__ == "__main__":
